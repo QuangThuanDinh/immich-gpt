@@ -21,6 +21,12 @@ from sqlalchemy.orm import Session
 from sqlalchemy import or_
 from ..models.job_run import JobRun
 
+TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+
+class JobStoppedError(ValueError):
+    pass
+
 
 class JobProgressService:
     def __init__(self, db: Session):
@@ -78,10 +84,18 @@ class JobProgressService:
         return job
 
     def start_job(self, job_id: str, total_count: int = 0) -> None:
-        job = self._get(job_id)
-        job.status = "starting"
-        job.total_count = total_count
-        job.started_at = _now()
+        claimed = self.db.query(JobRun).filter(
+            JobRun.id == job_id,
+            JobRun.status != "cancelled",
+        ).update({
+            JobRun.status: "starting",
+            JobRun.total_count: total_count,
+            JobRun.started_at: _now(),
+            JobRun.worker_active: True,
+        }, synchronize_session="fetch")
+        if not claimed:
+            self.db.rollback()
+            raise JobStoppedError(f"Job {job_id} was cancelled or deleted before execution")
         self.db.commit()
 
     def update_progress(
@@ -188,11 +202,71 @@ class JobProgressService:
         job.updated_at = _now()
         self.db.commit()
 
-    def delete_job(self, job_id: str) -> None:
-        self.flush()
+    def delete_job(self, job_id: str, user_id: Optional[str] = None) -> None:
         job = self._get(job_id)
-        self.db.delete(job)
-        self.db.commit()
+        if user_id is not None and job.user_id != user_id:
+            raise ValueError("Job not found")
+        if job.status not in TERMINAL_JOB_STATUSES:
+            raise ValueError("Can only delete completed, failed, or cancelled jobs")
+        if not job.user_id:
+            raise ValueError("Job is missing an owner")
+        self.delete_jobs(job.user_id, [job_id])
+
+    def delete_jobs(self, user_id: str, job_ids: Optional[List[str]] = None) -> int:
+        from ..models.prompt_run import PromptRun
+        from ..models.audit_log import AuditLog
+        from ..models.routing_plan import RoutingPlan, RoutingPlanItem
+        from .routing_state import preserve_routing_state
+
+        try:
+            query = self.db.query(JobRun).filter(
+                JobRun.user_id == user_id,
+                JobRun.status.in_(TERMINAL_JOB_STATUSES),
+            )
+            if job_ids is not None:
+                query = query.filter(JobRun.id.in_(job_ids))
+            # Take the SQLite write lock before checking worker activity.
+            query.update({JobRun.status: JobRun.status}, synchronize_session=False)
+            if query.filter(JobRun.worker_active.is_(True)).count():
+                raise ValueError("A finished job still has an active worker; wait for it to stop")
+            ids = [job_id for (job_id,) in query.with_entities(JobRun.id).all()]
+            if job_ids is not None and set(ids) != set(job_ids):
+                raise ValueError("Job state changed before deletion; wait for execution to stop")
+            if not ids:
+                self.db.commit()
+                return 0
+            preserve_routing_state(self.db, user_id)
+            for start in range(0, len(ids), 100):
+                batch_ids = ids[start:start + 100]
+                plans = self.db.query(RoutingPlan.id).filter(
+                    RoutingPlan.user_id == user_id,
+                    RoutingPlan.job_id.in_(batch_ids),
+                )
+                self.db.query(RoutingPlanItem).filter(
+                    RoutingPlanItem.user_id == user_id,
+                    RoutingPlanItem.plan_id.in_(plans),
+                ).delete(synchronize_session=False)
+                self.db.query(RoutingPlan).filter(
+                    RoutingPlan.user_id == user_id,
+                    RoutingPlan.job_id.in_(batch_ids),
+                ).delete(synchronize_session=False)
+                self.db.query(PromptRun).filter(
+                    PromptRun.job_run_id.in_(batch_ids),
+                ).delete(synchronize_session=False)
+                self.db.query(AuditLog).filter(
+                    AuditLog.user_id == user_id,
+                    AuditLog.job_run_id.in_(batch_ids),
+                ).delete(synchronize_session=False)
+                self.db.query(JobRun).filter(
+                    JobRun.user_id == user_id,
+                    JobRun.id.in_(batch_ids),
+                ).delete(synchronize_session=False)
+            self.db.commit()
+            self._dirty_job_ids.difference_update(ids)
+            return len(ids)
+        except Exception:
+            self.db.rollback()
+            raise
 
     def get_job(self, job_id: str) -> Optional[JobRun]:
         return self.db.query(JobRun).filter(JobRun.id == job_id).first()

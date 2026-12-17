@@ -12,6 +12,8 @@ from ..models.bucket import Bucket
 from ..models.asset import Asset
 from ..models.routing_plan import RoutingPlanItem
 from ..models.audit_log import AuditLog
+from ..models.job_run import JobRun
+from ..models.routing_plan import RoutingPlan
 from .immich_client import ImmichClient, ImmichError
 
 
@@ -47,6 +49,7 @@ class RoutingWritebackService:
         self.db = db
         self.user_id = user_id
         self.immich = immich_client or ImmichClient()
+        self._job_run_id: Optional[str] = None
 
     def apply_item(self, item: RoutingPlanItem) -> RoutingWritebackResult:
         item_id = item.id
@@ -86,6 +89,13 @@ class RoutingWritebackService:
         album_name = leaf.immich_album_name or leaf.path or leaf.name
         target_album_id: Optional[str] = leaf.immich_album_id
         create_album_if_missing = bool(leaf.create_album_if_missing)
+        self._job_run_id = self.db.query(JobRun.id).join(
+            RoutingPlan, RoutingPlan.job_id == JobRun.id,
+        ).filter(
+            RoutingPlan.id == item.plan_id,
+            RoutingPlan.user_id == self.user_id,
+            JobRun.user_id == self.user_id,
+        ).scalar()
 
         self.db.rollback()
 
@@ -194,10 +204,16 @@ class RoutingWritebackService:
         details: Optional[dict] = None,
         error: Optional[str] = None,
     ) -> None:
+        if self._job_run_id is not None and not self.db.query(JobRun.id).filter(
+            JobRun.id == self._job_run_id,
+            JobRun.user_id == self.user_id,
+        ).first():
+            raise RuntimeError("Job history was deleted during writeback")
         log = AuditLog(
             id=str(uuid.uuid4()),
             user_id=self.user_id,
             asset_id=asset_id,
+            job_run_id=self._job_run_id,
             action=action,
             status=status,
             details_json=details,

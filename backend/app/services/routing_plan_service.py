@@ -4,7 +4,7 @@ RoutingPlanService — manage routing plans and their items.
 from __future__ import annotations
 import uuid
 from datetime import datetime
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Iterator
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session, load_only
@@ -13,6 +13,7 @@ from ..config import settings
 from ..models.routing_plan import RoutingPlan, RoutingPlanItem
 from ..models.bucket import Bucket
 from .routing_decision import RoutingDecision
+from .routing_state import preserve_routing_state
 
 
 class RoutingPlanService:
@@ -132,7 +133,6 @@ class RoutingPlanService:
         asset_id: str,
         decision: RoutingDecision,
         ai_metadata: Dict[str, Any],
-        raw_ai_response: Optional[Dict[str, Any]] = None,
     ) -> RoutingPlanItem:
         primary = decision.primary
 
@@ -158,10 +158,11 @@ class RoutingPlanService:
             suggested_tags_json=list(ai_metadata.get("tags") or []),
             suggested_location_json=ai_metadata.get("location"),
             suggested_caption=ai_metadata.get("caption"),
-            raw_ai_response_json=raw_ai_response or {},
             status=status,
         )
         self.db.add(item)
+        self.db.flush()
+        preserve_routing_state(self.db, self.user_id, [asset_id])
         self.db.commit()
         self.db.refresh(item)
         return item
@@ -249,6 +250,22 @@ class RoutingPlanService:
             )
             .first()
         )
+
+    def iter_items(self, plan_id: str) -> Iterator[RoutingPlanItem]:
+        last_id = None
+        while True:
+            query = self.db.query(RoutingPlanItem).filter(
+                RoutingPlanItem.plan_id == plan_id,
+                RoutingPlanItem.user_id == self.user_id,
+            )
+            if last_id is not None:
+                query = query.filter(RoutingPlanItem.id > last_id)
+            batch = query.order_by(RoutingPlanItem.id).limit(100).all()
+            if not batch:
+                return
+            last_id = batch[-1].id
+            yield from batch
+            del batch
 
     # ------------------------------------------------------------------
     # Summary
@@ -505,9 +522,14 @@ class RoutingPlanService:
         plan = self.get_plan(plan_id)
         if not plan:
             return
-        items = self.list_items(plan_id)
-        any_pending = any(i.status in ("pending", "approved") for i in items)
-        any_applied = any(i.status == "applied" for i in items)
+        statuses = dict(self.db.query(
+            RoutingPlanItem.status, func.count(RoutingPlanItem.id),
+        ).filter(
+            RoutingPlanItem.plan_id == plan_id,
+            RoutingPlanItem.user_id == self.user_id,
+        ).group_by(RoutingPlanItem.status).all())
+        any_pending = statuses.get("pending", 0) + statuses.get("approved", 0) > 0
+        any_applied = statuses.get("applied", 0) > 0
         if any_pending:
             plan.status = "partially_applied"
         elif any_applied:

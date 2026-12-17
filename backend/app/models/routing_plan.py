@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Boolean, Float, Text, DateTime, JSON
+from sqlalchemy import Column, String, Boolean, Float, Text, DateTime, JSON, Index
 from sqlalchemy.sql import func
 from ..database import Base
 
@@ -54,7 +54,6 @@ class RoutingPlanItem(Base):
     suggested_location_json = Column(JSON, nullable=True)
     suggested_caption = Column(Text, nullable=True)
 
-    raw_ai_response_json = Column(JSON, nullable=True)
 
     # status: "pending", "approved", "rejected", "applied", "failed"
     status = Column(String, nullable=False, default="pending", index=True)
@@ -62,3 +61,7 @@ class RoutingPlanItem(Base):
 
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        Index("ix_routing_plan_items_owner_asset", "user_id", "asset_id", "plan_id"),
+    )

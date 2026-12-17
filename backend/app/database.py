@@ -88,6 +88,15 @@ def init_db():
             # Override the URL so it always matches the runtime engine.
             alembic_cfg.set_main_option("sqlalchemy.url", str(engine.url))
             command.upgrade(alembic_cfg, "head")
+            if not settings.REDIS_URL:
+                with SessionLocal() as db:
+                    db.query(job_run.JobRun).filter(
+                        job_run.JobRun.worker_active.is_(True),
+                    ).update(
+                        {job_run.JobRun.worker_active: False},
+                        synchronize_session=False,
+                    )
+                    db.commit()
             return
     except Exception:
         if str(engine.url) not in {"sqlite:///:memory:", "sqlite://"}:

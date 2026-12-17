@@ -7,12 +7,13 @@ LeafPromptCompiler / RoutingDecisionService / RoutingPlanService stack.
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import islice
 import json
 import uuid
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Iterable, Iterator
 
-from sqlalchemy import or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import or_
+from sqlalchemy.orm import Session, Query
 
 from ..models.asset import Asset
 from ..models.bucket import Bucket
@@ -28,6 +29,7 @@ from ..services.routing_decision import RoutingDecisionService
 from ..services.routing_plan_service import RoutingPlanService
 from ..services.routing_writeback import RoutingWritebackService
 from ..services.routing_schemas import AIRoutingResult
+from .routing_state import has_routing_history, latest_routing_status, preserve_routing_state
 
 
 GLOBAL_SYSTEM_PROMPT = """You are classifying personal photo library assets into a user-defined routing tree.
@@ -130,8 +132,9 @@ class RoutingClassificationOrchestrator:
                 status="draft",
             )
 
-        assets = self._load_assets(asset_ids, limit, force=force, plan_id=plan.id)
-        total = len(assets)
+        selected_ids = self._load_asset_ids(asset_ids, limit, force=force, plan_id=plan.id)
+        total = len(selected_ids)
+        assets = self._iter_assets(selected_ids)
         self.job_service.update_progress(job_id, total=total,
                                          log_line=f"Found {total} assets to process")
 
@@ -152,7 +155,7 @@ class RoutingClassificationOrchestrator:
         if auto_approve:
             self._apply_auto_apply_items(plan.id, approve_all=True)
         elif review_only:
-            for item in self.plan_service.list_items(plan.id):
+            for item in self.plan_service.iter_items(plan.id):
                 if item.status == "approved":
                     item.status = "pending"
             self.db.commit()
@@ -164,7 +167,7 @@ class RoutingClassificationOrchestrator:
 
     def _process_assets_sequentially(
         self,
-        assets: List[Asset],
+        assets: Iterable[Asset],
         leaves: List[Bucket],
         plan: RoutingPlan,
         job_id: str,
@@ -208,12 +211,13 @@ class RoutingClassificationOrchestrator:
 
     def _process_assets_in_parallel(
         self,
-        assets: List[Asset],
+        assets: Iterable[Asset],
         leaves: List[Bucket],
         plan: RoutingPlan,
         job_id: str,
         total: int,
     ) -> bool:
+        asset_iterator = iter(assets)
         with ThreadPoolExecutor(max_workers=self.processing_concurrency) as executor:
             for batch_start in range(0, total, self.processing_concurrency):
                 current = self.job_service.get_job(job_id)
@@ -228,9 +232,7 @@ class RoutingClassificationOrchestrator:
                     self.job_service.flush()
                     return True
 
-                batch = assets[
-                    batch_start:batch_start + self.processing_concurrency
-                ]
+                batch = list(islice(asset_iterator, self.processing_concurrency))
                 prepared: list[PreparedRoutingAsset] = []
                 for offset, asset in enumerate(batch):
                     index = batch_start + offset
@@ -315,14 +317,12 @@ class RoutingClassificationOrchestrator:
             job_run_id=job_id,
             provider_name=self.provider.provider_name,
             model_name=getattr(self.provider, "model", None) or getattr(self.provider, "_model", None),
-            assembled_prompt_json={
-                "messages": messages,
-                "leaf_paths": [l.path or l.name for l in leaves],
-            },
             status="pending",
         )
         prompt_run_id = prompt_run.id
         self.db.add(prompt_run)
+        self.db.flush()
+        preserve_routing_state(self.db, self.user_id, [asset_id])
         self.db.commit()
         return PreparedRoutingAsset(
             asset_id=asset_id,
@@ -385,7 +385,6 @@ class RoutingClassificationOrchestrator:
             asset_id=request.asset_id,
             decision=decision,
             ai_metadata=ai_result.metadata.model_dump(),
-            raw_ai_response=ai_result.model_dump(),
         )
 
     def _save_prepared_error(
@@ -399,6 +398,8 @@ class RoutingClassificationOrchestrator:
         if prompt_run:
             prompt_run.status = "failed"
             prompt_run.error_message = str(exc)
+            self.db.flush()
+            preserve_routing_state(self.db, self.user_id, [request.asset_id])
             self.db.commit()
 
     # ------------------------------------------------------------------
@@ -564,7 +565,7 @@ class RoutingClassificationOrchestrator:
         *,
         approve_all: bool = False,
     ) -> None:
-        items = self.plan_service.list_items(plan_id)
+        items = self.plan_service.iter_items(plan_id)
         for item in items:
             if approve_all and item.status == "pending":
                 item.status = "approved"
@@ -588,13 +589,13 @@ class RoutingClassificationOrchestrator:
     # Helpers
     # ------------------------------------------------------------------
 
-    def _load_assets(
+    def _asset_query(
         self,
         asset_ids: Optional[List[str]],
         limit: Optional[int],
         force: bool = False,
         plan_id: Optional[str] = None,
-    ) -> List[Asset]:
+    ) -> Query:
         q = self.db.query(Asset).filter(Asset.user_id == self.user_id)
         if asset_ids:
             q = q.filter(Asset.id.in_(asset_ids))
@@ -608,24 +609,10 @@ class RoutingClassificationOrchestrator:
                 )
             )
         if not force:
-            review_only = RoutingPlan.scope_json["review_only"].as_boolean()
-            latest_prompt_status = (
-                select(PromptRun.status)
-                .where(PromptRun.asset_id == Asset.id)
-                .order_by(PromptRun.created_at.desc(), PromptRun.id.desc())
-                .limit(1)
-                .scalar_subquery()
-            )
+            latest_prompt_status = latest_routing_status()
             q = q.filter(
-                ~Asset.id.in_(
-                    self.db.query(RoutingPlanItem.asset_id)
-                    .join(RoutingPlan, RoutingPlan.id == RoutingPlanItem.plan_id)
-                    .filter(
-                        RoutingPlanItem.user_id == self.user_id,
-                        RoutingPlan.user_id == self.user_id,
-                        or_(review_only.is_(None), review_only.is_(False)),
-                    )
-                ),
+                Asset.routing_processed.is_(False),
+                ~has_routing_history(),
                 or_(
                     latest_prompt_status.is_(None),
                     latest_prompt_status != "failed",
@@ -634,7 +621,31 @@ class RoutingClassificationOrchestrator:
         q = q.order_by(Asset.created_at.asc(), Asset.id.asc())
         if limit:
             q = q.limit(limit)
-        return q.all()
+        return q
+
+    def _load_asset_ids(
+        self, asset_ids: Optional[List[str]], limit: Optional[int],
+        force: bool = False, plan_id: Optional[str] = None,
+    ) -> List[str]:
+        return [
+            asset_id for (asset_id,) in
+            self._asset_query(asset_ids, limit, force, plan_id).with_entities(Asset.id).all()
+        ]
+
+    def _iter_assets(self, asset_ids: List[str]) -> Iterator[Asset]:
+        for start in range(0, len(asset_ids), 100):
+            batch_ids = asset_ids[start:start + 100]
+            batch = {
+                asset.id: asset for asset in self.db.query(Asset).filter(
+                    Asset.user_id == self.user_id,
+                    Asset.id.in_(batch_ids),
+                ).all()
+            }
+            for asset_id in batch_ids:
+                if asset_id not in batch:
+                    raise ValueError(f"Selected asset {asset_id} is no longer available")
+                yield batch[asset_id]
+            del batch
 
 
 ROUTING_OUTPUT_SCHEMA_INSTRUCTIONS = """Return ONLY a JSON object with these exact fields:

@@ -530,9 +530,8 @@ def test_review_only_items_do_not_count_as_routing_history(db):
     ])
     db.commit()
 
-    assets = _make_orchestrator(db)._load_assets(None, None)
+    asset_ids = _make_orchestrator(db)._load_asset_ids(None, None)
 
-    asset_ids = {asset.id for asset in assets}
     assert review_asset.id in asset_ids
     assert routed_asset.id not in asset_ids
 
@@ -566,16 +565,36 @@ def test_normal_routing_skips_latest_failures_but_full_routing_includes_them(db)
     db.commit()
 
     orchestrator = _make_orchestrator(db)
-    normal_ids = {
-        asset.id for asset in orchestrator._load_assets(None, None, force=False)
-    }
-    full_ids = {
-        asset.id for asset in orchestrator._load_assets(None, None, force=True)
-    }
+    normal_ids = set(orchestrator._load_asset_ids(None, None, force=False))
+    full_ids = set(orchestrator._load_asset_ids(None, None, force=True))
 
     assert failed_asset.id not in normal_ids
     assert recovered_asset.id in normal_ids
     assert failed_asset.id in full_ids
+
+
+def test_classification_snapshots_ids_and_hydrates_bounded_batches(db):
+    from sqlalchemy import event
+
+    assets = [_make_asset(db, f"bounded-{index}") for index in range(205)]
+    expected = [asset.id for asset in sorted(assets, key=lambda asset: (asset.created_at, asset.id))]
+    db.expunge_all()
+    orchestrator = _make_orchestrator(db)
+    ids = orchestrator._load_asset_ids(None, None, force=True)
+    assert ids == expected
+    assert not any(isinstance(value, Asset) for value in db.identity_map.values())
+    batch_sizes = []
+
+    def observe(_connection, _cursor, statement, parameters, _context, _many):
+        if "assets.id IN (" in statement and statement.lstrip().startswith("SELECT"):
+            batch_sizes.append(len(parameters) - 1)
+
+    event.listen(db.bind, "before_cursor_execute", observe)
+    try:
+        assert [asset.id for asset in orchestrator._iter_assets(ids)] == ids
+    finally:
+        event.remove(db.bind, "before_cursor_execute", observe)
+    assert batch_sizes == [100, 100, 5]
 
 
 def test_process_asset_stops_when_image_preparation_fails(db):
@@ -815,6 +834,31 @@ def test_writeback_releases_transaction_during_immich_calls(db):
     )
 
 
+def test_writeback_audits_are_owned_by_the_plan_job(db):
+    from app.models.job_run import JobRun
+    from app.models.audit_log import AuditLog
+
+    asset = _make_asset(db, "audit-owner-asset")
+    leaf = db.query(Bucket).filter(Bucket.user_id == TEST_USER_ID).first()
+    leaf.write_description = True
+    job = JobRun(id="audit-job", user_id=TEST_USER_ID, job_type="routing_classification")
+    db.add(job)
+    db.commit()
+    plan = RoutingPlanService(db, TEST_USER_ID).create_plan(job_id=job.id)
+    item = RoutingPlanItem(
+        id="audit-item", user_id=TEST_USER_ID, plan_id=plan.id,
+        asset_id=asset.id, primary_bucket_id=leaf.id,
+        suggested_description="New caption", status="approved",
+    )
+    db.add(item)
+    db.commit()
+    result = RoutingWritebackService(db, TEST_USER_ID, MagicMock()).apply_item(item)
+    assert result.description_written is True
+    assert db.query(AuditLog).filter(
+        AuditLog.asset_id == asset.id,
+    ).one().job_run_id == "audit-job"
+
+
 def test_classification_rolls_back_before_logging_asset_failure(db):
     orchestrator = _make_orchestrator(db)
     asset = _make_asset(db, "failed-asset")
@@ -824,7 +868,7 @@ def test_classification_rolls_back_before_logging_asset_failure(db):
         return_value=[MagicMock()]
     )
     orchestrator.plan_service.create_plan = MagicMock(return_value=plan)
-    orchestrator._load_assets = MagicMock(return_value=[asset])
+    orchestrator._load_asset_ids = MagicMock(return_value=[asset.id])
     orchestrator._process_asset = MagicMock(
         side_effect=RuntimeError("original database failure")
     )
@@ -867,7 +911,7 @@ def test_review_only_classification_does_not_auto_apply(db):
     orchestrator = _make_orchestrator(db)
     orchestrator.job_service = MagicMock()
     orchestrator.tree_service.get_enabled_leaves = MagicMock(return_value=[bucket])
-    orchestrator._load_assets = MagicMock(return_value=[])
+    orchestrator._load_asset_ids = MagicMock(return_value=[])
     orchestrator._apply_auto_apply_items = MagicMock()
 
     result = orchestrator.run_classification_job(
@@ -887,7 +931,7 @@ def test_recurring_auto_approval_applies_all_pending_items(db):
     pending = SimpleNamespace(status="pending", auto_apply=False, error_message=None)
     approved = SimpleNamespace(status="approved", auto_apply=False, error_message=None)
     failed = SimpleNamespace(status="failed", auto_apply=False, error_message="AI failed")
-    orchestrator.plan_service.list_items = MagicMock(
+    orchestrator.plan_service.iter_items = MagicMock(
         return_value=[pending, approved, failed],
     )
     orchestrator.plan_service.mark_plan_applied = MagicMock()

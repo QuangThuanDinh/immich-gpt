@@ -55,7 +55,14 @@ export default function Jobs() {
   const resumeMut  = useMutation({ mutationFn: resumeJob,  onSuccess: () => qc.invalidateQueries({ queryKey: ["jobs"] }) });
   const deleteMut  = useMutation({
     mutationFn: deleteJob,
-    onSuccess: () => { setConfirmDeleteId(null); qc.invalidateQueries({ queryKey: ["jobs"] }); },
+    onSuccess: () => {
+      setConfirmDeleteId(null);
+      qc.invalidateQueries({ queryKey: ["jobs"] });
+      qc.invalidateQueries({ queryKey: ["job"] });
+      qc.invalidateQueries({ queryKey: ["routing-plans"] });
+      qc.invalidateQueries({ queryKey: ["routing-plan-summary"] });
+      qc.invalidateQueries({ queryKey: ["routing-plan-items"] });
+    },
   });
 
   return (
@@ -129,9 +136,10 @@ export default function Jobs() {
                     {isTerminal && (
                       confirmDeleteId === job.id ? (
                         <div className={styles.confirmRow} onClick={(e) => e.stopPropagation()}>
-                          <span className={styles.confirmText}>Delete?</span>
+                          <span className={styles.confirmText}>Delete job, history, and plans (including unapproved suggestions)?</span>
                           <button onClick={() => deleteMut.mutate(job.id)} className={styles.confirmYes}>Yes</button>
                           <button onClick={() => setConfirmDeleteId(null)} className={styles.confirmNo}>No</button>
+                          {deleteMut.isError && <span role="alert">{deleteMut.error.message}</span>}
                         </div>
                       ) : (
                         <button onClick={(e) => { e.stopPropagation(); setConfirmDeleteId(job.id); }} title="Delete" className={styles.iconBtn}>

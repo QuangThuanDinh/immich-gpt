@@ -33,7 +33,7 @@ _WEAK_SECRET_KEYS = {
 class Settings(BaseSettings):
     # App
     APP_NAME: str = "Immich GPT"
-    APP_VERSION: str = "0.6.33"
+    APP_VERSION: str = "0.6.34"
     DEBUG: bool = False
     TZ: str = "UTC"
 

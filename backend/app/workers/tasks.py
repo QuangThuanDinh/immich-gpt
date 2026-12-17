@@ -5,6 +5,7 @@ Decorated with rq.job so RQ can auto-retry on transient failures.
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
+import logging
 from typing import Optional, List
 import uuid
 
@@ -12,13 +13,25 @@ from sqlalchemy import or_
 from sqlalchemy.dialects.sqlite import insert
 
 from ..database import SessionLocal
-from ..services.job_progress import JobProgressService
+from ..services.job_progress import JobProgressService, JobStoppedError
 from ..services.asset_sync import AssetSyncService
 from ..services.immich_client import ImmichClient
 from ..services.routing_classification import RoutingClassificationOrchestrator
 from ..services.provider_resolver import resolve_user_provider
 from ..services.secret_store import decrypt_secret
 from ..services.user_preferences import get_processing_concurrency
+
+logger = logging.getLogger(__name__)
+
+
+def _release_job_worker(db, job_id: str) -> None:
+    from ..models.job_run import JobRun
+
+    db.rollback()
+    db.query(JobRun).filter(JobRun.id == job_id).update(
+        {JobRun.worker_active: False}, synchronize_session=False,
+    )
+    db.commit()
 
 
 def _immich_client_context(client):
@@ -315,6 +328,9 @@ def run_asset_sync(
                     progress_cb("No newly synced assets require routing")
         return result
 
+    except JobStoppedError as exc:
+        logger.info("%s", exc)
+        return {"status": "cancelled", "job_id": job_id}
     except Exception as e:
         db.rollback()
         try:
@@ -323,7 +339,10 @@ def run_asset_sync(
             pass
         raise
     finally:
-        db.close()
+        try:
+            _release_job_worker(db, job_id)
+        finally:
+            db.close()
 
 
 def run_routing_classification(
@@ -364,6 +383,9 @@ def run_routing_classification(
             )
         return {"status": "done"}
 
+    except JobStoppedError as exc:
+        logger.info("%s", exc)
+        return {"status": "cancelled", "job_id": job_id}
     except Exception as e:
         db.rollback()
         try:
@@ -372,4 +394,7 @@ def run_routing_classification(
             pass
         raise
     finally:
-        db.close()
+        try:
+            _release_job_worker(db, job_id)
+        finally:
+            db.close()

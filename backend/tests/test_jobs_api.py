@@ -12,6 +12,10 @@ from sqlalchemy.orm import sessionmaker
 
 from app.models.asset import Asset
 from app.models.job_run import JobRun
+from app.models.audit_log import AuditLog
+from app.models.prompt_run import PromptRun
+from app.models.routing_plan import RoutingPlan, RoutingPlanItem
+from tests.conftest import TEST_USER_ID, TEST_ADMIN_ID
 
 
 # ---------------------------------------------------------------------------
@@ -704,3 +708,146 @@ def test_cancel_already_cancelled_rejected(client, db):
     job = _make_job(db, status="cancelled")
     r = client.post(f"/api/jobs/{job.id}/cancel")
     assert r.status_code == 400
+
+
+def _job_history(db, job, *, archived=False, review_only=False):
+    asset = Asset(
+        id=str(uuid.uuid4()), user_id=job.user_id, immich_id=str(uuid.uuid4()),
+    )
+    plan = RoutingPlan(
+        id=str(uuid.uuid4()), user_id=job.user_id, job_id=job.id,
+        status="ready", archived=archived, scope_json={"review_only": review_only},
+    )
+    prompt = PromptRun(
+        id=str(uuid.uuid4()), asset_id=asset.id, job_run_id=job.id,
+        provider_name="fake", status="success",
+    )
+    db.add_all([
+        asset, plan, prompt,
+        RoutingPlanItem(
+            id=str(uuid.uuid4()), user_id=job.user_id, plan_id=plan.id,
+            asset_id=asset.id, suggested_description="Keep until deletion",
+        ),
+        AuditLog(
+            id=str(uuid.uuid4()), user_id=job.user_id, job_run_id=job.id,
+            asset_id=asset.id, action="job-test",
+        ),
+    ])
+    db.commit()
+    return asset, plan, prompt
+
+
+def test_delete_job_cleans_archived_history_and_preserves_asset_state(client, db):
+    job = _make_job(db, status="completed")
+    job_id = job.id
+    asset, plan, _ = _job_history(db, job, archived=True)
+    asset_id, plan_id = asset.id, plan.id
+    unrelated = _make_job(db, status="completed")
+    other_asset, other_plan, _ = _job_history(db, unrelated)
+    db.add(AuditLog(
+        id="independent-audit", user_id=TEST_USER_ID, asset_id=asset_id,
+        action="unrelated",
+    ))
+    db.commit()
+
+    response = client.delete(f"/api/jobs/{job_id}")
+
+    assert response.status_code == 200
+    db.expire_all()
+    assert db.get(JobRun, job_id) is None
+    assert db.get(RoutingPlan, plan_id) is None
+    assert db.query(RoutingPlanItem).filter_by(plan_id=plan_id).count() == 0
+    assert db.query(PromptRun).filter_by(job_run_id=job_id).count() == 0
+    assert db.query(AuditLog).filter_by(job_run_id=job_id).count() == 0
+    assert db.get(AuditLog, "independent-audit") is not None
+    kept_asset = db.get(Asset, asset_id)
+    assert kept_asset.routing_processed is True
+    assert kept_asset.routing_last_status == "success"
+    assert db.get(RoutingPlan, other_plan.id) is not None
+    assert db.get(Asset, other_asset.id) is not None
+
+
+def test_bulk_job_cleanup_preserves_active_and_other_users_jobs(client, db):
+    finished = [_make_job(db, status=status) for status in ("completed", "failed", "cancelled")]
+    ids = [job.id for job in finished]
+    for job in finished:
+        _job_history(db, job)
+    active = _make_job(db, status="classifying_ai")
+    other = JobRun(
+        id="other-user-job", user_id=TEST_ADMIN_ID, job_type="routing_classification",
+        status="completed",
+    )
+    db.add(other)
+    db.commit()
+    _, other_plan, _ = _job_history(db, other)
+
+    assert client.delete("/api/jobs").json() == {"deleted": 3}
+    db.expire_all()
+    assert db.query(JobRun).filter(JobRun.id.in_(ids)).count() == 0
+    assert db.get(JobRun, active.id) is not None
+    assert db.get(RoutingPlan, other_plan.id) is not None
+    assert client.delete("/api/jobs/other-user-job").status_code == 404
+
+
+def test_job_cleanup_waits_for_cancelled_worker(client, db):
+    job = _make_job(db, status="cancelled")
+    job.worker_active = True
+    db.commit()
+    _, plan, _ = _job_history(db, job)
+    assert client.delete(f"/api/jobs/{job.id}").status_code == 409
+    assert client.delete("/api/jobs").status_code == 409
+    assert db.get(RoutingPlan, plan.id) is not None
+    job.worker_active = False
+    db.commit()
+    assert client.delete(f"/api/jobs/{job.id}").status_code == 200
+
+
+def test_job_cleanup_rolls_back_all_history_on_failure(db):
+    from app.services.job_progress import JobProgressService
+
+    job = _make_job(db, status="completed")
+    job_id = job.id
+    asset, plan, prompt = _job_history(db, job)
+    asset_id, plan_id, prompt_id = asset.id, plan.id, prompt.id
+    with patch.object(db, "commit", side_effect=RuntimeError("commit failed")):
+        with pytest.raises(RuntimeError, match="commit failed"):
+            JobProgressService(db).delete_job(job_id, TEST_USER_ID)
+    db.expire_all()
+    assert db.get(JobRun, job_id) is not None
+    assert db.get(RoutingPlan, plan_id) is not None
+    assert db.get(PromptRun, prompt_id) is not None
+    assert db.get(Asset, asset_id).routing_processed is False
+
+
+def test_deleting_latest_attempt_keeps_status_newer_than_remaining_history(db):
+    from datetime import datetime
+    from app.services.job_progress import JobProgressService
+    from app.services.routing_state import latest_routing_status
+
+    old = _make_job(db, status="failed")
+    new = _make_job(db, status="completed")
+    asset, _, prompt = _job_history(db, new, review_only=True)
+    asset_id, new_id = asset.id, new.id
+    prompt.created_at = datetime(2026, 1, 2)
+    db.add(PromptRun(
+        id="older-failure", asset_id=asset_id, job_run_id=old.id,
+        provider_name="fake", status="failed", created_at=datetime(2026, 1, 1),
+    ))
+    db.commit()
+
+    JobProgressService(db).delete_job(new_id, TEST_USER_ID)
+    assert db.query(latest_routing_status()).select_from(Asset).filter(
+        Asset.id == asset_id,
+    ).scalar() == "success"
+    db.expire_all()
+    assert db.get(Asset, asset_id).routing_processed is False
+
+
+def test_deleted_or_cancelled_job_cannot_start(db):
+    from app.services.job_progress import JobProgressService, JobStoppedError
+
+    job = _make_job(db, status="cancelled")
+    with pytest.raises(JobStoppedError):
+        JobProgressService(db).start_job(job.id)
+    with pytest.raises(JobStoppedError):
+        JobProgressService(db).start_job("deleted-job")

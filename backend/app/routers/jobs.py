@@ -68,11 +68,10 @@ def clear_terminal_jobs(
     current_user=Depends(require_active_user),
 ):
     """Delete all completed, failed, and cancelled jobs for the current user."""
-    deleted = db.query(JobRun).filter(
-        JobRun.user_id == current_user.id,
-        JobRun.status.in_(list(_TERMINAL)),
-    ).delete(synchronize_session=False)
-    db.commit()
+    try:
+        deleted = JobProgressService(db).delete_jobs(current_user.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"deleted": deleted}
 
 
@@ -249,7 +248,10 @@ def delete_job(
         raise HTTPException(status_code=404, detail="Job not found")
     if j.status not in _TERMINAL:
         raise HTTPException(status_code=400, detail="Can only delete completed, failed, or cancelled jobs")
-    svc.delete_job(job_id)
+    try:
+        svc.delete_job(job_id, current_user.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"deleted": True}
 
 

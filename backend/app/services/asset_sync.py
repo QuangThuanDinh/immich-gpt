@@ -179,6 +179,8 @@ class AssetSyncService:
             excluded_motion_ids=excluded_motion_ids,
             filter_motion_assets=trash_lookup_completed,
         )
+        if hasattr(self.immich, "release_album_assets"):
+            self.immich.release_album_assets(album_id)
         result["errors"] += preparation_errors
         return self._finish_sync(
             result,
@@ -252,6 +254,8 @@ class AssetSyncService:
                 )
             )
             total_created += result["created"]
+            if hasattr(self.immich, "release_album_assets"):
+                self.immich.release_album_assets(album_id)
             total_updated += result["updated"]
             total_errors += result["errors"]
             total_unchanged += result["unchanged"]
@@ -353,14 +357,15 @@ class AssetSyncService:
             return set(), False, 1
 
     def _known_live_photo_motion_ids(self) -> Set[str]:
-        query = self.db.query(Asset.raw_metadata_json)
+        query = self.db.query(
+            Asset.raw_metadata_json["livePhotoVideoId"].as_string(),
+        )
         if self.user_id:
             query = query.filter(Asset.user_id == self.user_id)
         return {
             motion_id
-            for (metadata,) in query.all()
-            if isinstance(metadata, dict)
-            and (motion_id := metadata.get("livePhotoVideoId"))
+            for (motion_id,) in query.yield_per(100)
+            if motion_id
         }
 
     def _recover_incomplete_assets(
@@ -390,7 +395,7 @@ class AssetSyncService:
                 people,
                 faces,
                 raw_metadata,
-            ) in query.all()
+            ) in query.yield_per(100)
             if any(
                 value is None
                 for value in (tags, people, faces, raw_metadata)
@@ -739,16 +744,19 @@ class AssetSyncService:
         self,
         additional_motion_ids: Optional[Set[str]] = None,
     ) -> Set[str]:
-        query = self.db.query(Asset)
+        query = self.db.query(
+            Asset.id, Asset.user_id, Asset.immich_id, Asset.asset_type,
+            Asset.raw_metadata_json["livePhotoVideoId"].as_string(),
+        )
         if self.user_id:
             query = query.filter(Asset.user_id == self.user_id)
-        assets = query.all()
-        motion_assets = {
-            (asset.user_id, metadata.get("livePhotoVideoId"))
-            for asset in assets
-            if isinstance((metadata := asset.raw_metadata_json), dict)
-            and metadata.get("livePhotoVideoId")
-        }
+        motion_assets = set()
+        videos = []
+        for asset_id, user_id, immich_id, asset_type, motion_id in query.yield_per(100):
+            if motion_id:
+                motion_assets.add((user_id, motion_id))
+            if asset_type == "VIDEO":
+                videos.append((asset_id, user_id, immich_id))
         motion_assets.update(
             (self.user_id, motion_id)
             for motion_id in (additional_motion_ids or set())
@@ -756,15 +764,16 @@ class AssetSyncService:
         if not motion_assets:
             return set()
 
-        companions = [
-            asset for asset in assets
-            if (asset.user_id, asset.immich_id) in motion_assets
-            and asset.asset_type == "VIDEO"
-        ]
-        companion_ids = {asset.id for asset in companions}
-        for companion in companions:
-            self.db.delete(companion)
-        if companions:
+        companion_ids = {
+            asset_id for asset_id, user_id, immich_id in videos
+            if (user_id, immich_id) in motion_assets
+        }
+        ids = list(companion_ids)
+        for start in range(0, len(ids), 100):
+            self.db.query(Asset).filter(Asset.id.in_(ids[start:start + 100])).delete(
+                synchronize_session="fetch",
+            )
+        if companion_ids:
             self.db.commit()
         return companion_ids
 

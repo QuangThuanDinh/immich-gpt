@@ -268,6 +268,21 @@ def test_list_album_assets_caches_full_album_payload():
     )
 
 
+def test_album_cache_is_released_after_consumption_and_client_close():
+    client = ImmichClient("http://immich.local", "key")
+    mock_http = MagicMock()
+    mock_http.__enter__ = lambda self: self
+    mock_http.__exit__ = MagicMock(return_value=False)
+    mock_http.get.return_value = make_mock_response(200, {"assets": [{"id": "asset"}]})
+    with patch.object(client, "_client", return_value=mock_http):
+        client.list_album_assets("album-1")
+        client.release_album_assets("album-1")
+        client.list_album_assets("album-1")
+        client.close()
+        client.list_album_assets("album-1")
+    assert mock_http.get.call_count == 3
+
+
 def test_list_trashed_assets_uses_deleted_search_filter():
     client = ImmichClient("http://immich.local", "key")
     mock_http = MagicMock()

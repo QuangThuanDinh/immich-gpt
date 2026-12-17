@@ -49,6 +49,10 @@ class ImmichClient:
         if self._shared_client is not None:
             self._shared_client.close()
             self._shared_client = None
+        self._album_assets_cache.clear()
+
+    def release_album_assets(self, album_id: str) -> None:
+        self._album_assets_cache.pop(album_id, None)
 
     def _client(self) -> httpx.Client:
         return httpx.Client(

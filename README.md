@@ -8,9 +8,10 @@
 
 immich-gpt is a self-hosted web app that connects to your Immich library, pulls thumbnails and metadata, asks an AI model for descriptions, tags, and routing destinations, and lets you approve every write-back before it reaches Immich.
 
-**Version 0.6.33** switches to OIDC-only login with automatic migration of
-existing accounts by `preferred_username`. Back up your database and configure
-your private OIDC provider before upgrading.
+**Version 0.6.34** removes unused AI payloads with one-time startup compaction,
+cleans up job-owned history on deletion, and bounds asset-processing memory.
+Back up your database before upgrading: removed payloads cannot be recovered
+by downgrading. OIDC-only login and your existing provider configuration remain.
 
 ## Enhancements in this fork
 
@@ -30,6 +31,30 @@ Compared with the original project, this fork includes:
 - [x] Pre-hydration Live Photo companion filtering to avoid repeated detail and face requests
 
 ## Key highlights
+
+### Database and memory maintenance
+
+On upgrade, startup permanently drops saved assembled AI prompts and duplicated
+raw routing-plan responses, then compacts SQLite once before accepting requests.
+Keep a database backup: downgrading cannot recover the removed payloads. Stop
+other processes using the same database and allow temporary free space of at
+least twice the database size for compaction. A failure blocks startup and is
+logged; the migration retries safely on the next start.
+
+Deleting a finished job (including bulk clear) also deletes its prompt/response
+history, job-linked audit logs, and associated active or archived routing plans
+and suggestions. Synced assets, routing rules, schedules, and changes already
+written to Immich remain. Lightweight per-photo processing state prevents
+deletion from automatically reclassifying photos. Archiving alone deletes
+nothing. SQLite reuses pages freed by deletion; it is not compacted on every
+delete.
+
+Deletion waits until the job's worker has stopped writing. The single-process,
+non-Redis deployment clears stale worker flags after a restart; Redis-backed
+workers clear their flags on task exit or retry. Classification hydrates at
+most 100 assets at a time, sync relationship scans avoid full-library metadata
+loads, and album responses are released after their album is processed. Immich
+may still require a full-album response. No service or dependency is added.
 
 🧠 AI-driven — built to let AI do the heavy lifting instead of making you sort your library like it’s 2012. Compatible with OpenAI, Ollama and OpenRouter.
 

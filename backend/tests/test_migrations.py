@@ -16,6 +16,7 @@ import pytest
 from alembic.config import Config
 from alembic import command
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.engine import Connection
 
 
 @pytest.fixture(scope="module")
@@ -148,6 +149,86 @@ def test_oidc_upgrade_preserves_existing_accounts_and_data_but_revokes_password_
                 assert connection.execute(text(
                     "SELECT value FROM app_settings WHERE id='original-setting'"
                 )).scalar_one() == "UTC"
+        finally:
+            engine.dispose()
+    _run_with_temp_db(alembic_cfg, run)
+
+
+def test_ai_payload_removal_preserves_rows_and_processing_state(alembic_cfg):
+    def run(cfg):
+        command.upgrade(cfg, "2c3d4e5f6a7b")
+        engine = create_engine(cfg.get_main_option("sqlalchemy.url"))
+        try:
+            with engine.begin() as connection:
+                connection.execute(text(
+                    "INSERT INTO assets (id,user_id,immich_id) VALUES ('asset','owner','immich')"
+                ))
+                connection.execute(text(
+                    "INSERT INTO prompt_runs (id,asset_id,provider_name,status,created_at,assembled_prompt_json) "
+                    "VALUES ('old','asset','fake','failed','2026-01-01',:payload),"
+                    "('new','asset','fake','success','2026-01-02',:payload)"
+                ), {"payload": '"' + "x" * 500_000 + '"'})
+                connection.execute(text(
+                    "INSERT INTO routing_plans (id,user_id,scope_json,archived) "
+                    "VALUES ('plan','owner','{}',1)"
+                ))
+                connection.execute(text(
+                    "INSERT INTO routing_plan_items (id,user_id,plan_id,asset_id,suggested_description,raw_ai_response_json) "
+                    "VALUES ('item','owner','plan','asset','Keep this description',:payload)"
+                ), {"payload": '"' + "y" * 500_000 + '"'})
+            with engine.connect() as connection:
+                before = connection.execute(text("PRAGMA page_count")).scalar_one()
+            command.upgrade(cfg, "head")
+            assert "assembled_prompt_json" not in {
+                column["name"] for column in inspect(engine).get_columns("prompt_runs")
+            }
+            assert "raw_ai_response_json" not in {
+                column["name"] for column in inspect(engine).get_columns("routing_plan_items")
+            }
+            with engine.connect() as connection:
+                assert connection.execute(text("SELECT COUNT(*) FROM prompt_runs")).scalar_one() == 2
+                assert connection.execute(text(
+                    "SELECT routing_processed,routing_last_status,routing_last_prompt_id FROM assets"
+                )).one() == (1, "success", "new")
+                assert connection.execute(text(
+                    "SELECT suggested_description FROM routing_plan_items"
+                )).scalar_one() == "Keep this description"
+                assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
+                assert connection.execute(text("PRAGMA page_count")).scalar_one() < before
+            original = Connection.execute
+
+            def no_second_vacuum(connection, statement, *args, **kwargs):
+                assert str(statement).strip().upper() != "VACUUM"
+                return original(connection, statement, *args, **kwargs)
+
+            with patch.object(Connection, "execute", no_second_vacuum):
+                command.upgrade(cfg, "head")
+        finally:
+            engine.dispose()
+    _run_with_temp_db(alembic_cfg, run)
+
+
+def test_interrupted_compaction_retries_without_repeating_column_removal(alembic_cfg):
+    def run(cfg):
+        command.upgrade(cfg, "3d4e5f6a7b8c")
+        original = Connection.execute
+
+        def fail_vacuum(connection, statement, *args, **kwargs):
+            if str(statement).strip().upper() == "VACUUM":
+                raise RuntimeError("Simulated disk-space failure")
+            return original(connection, statement, *args, **kwargs)
+
+        with patch.object(Connection, "execute", fail_vacuum):
+            with pytest.raises(RuntimeError, match="disk-space failure"):
+                command.upgrade(cfg, "head")
+        engine = create_engine(cfg.get_main_option("sqlalchemy.url"))
+        try:
+            assert "assembled_prompt_json" not in {
+                column["name"] for column in inspect(engine).get_columns("prompt_runs")
+            }
+            with engine.connect() as connection:
+                assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "3d4e5f6a7b8c"
+            command.upgrade(cfg, "head")
         finally:
             engine.dispose()
     _run_with_temp_db(alembic_cfg, run)

@@ -593,6 +593,10 @@ export default function Dashboard() {
     onSuccess: () => {
       setConfirmClear(false);
       qc.invalidateQueries({ queryKey: ["jobs"] });
+      qc.invalidateQueries({ queryKey: ["job"] });
+      qc.invalidateQueries({ queryKey: ["routing-plans"] });
+      qc.invalidateQueries({ queryKey: ["routing-plan-summary"] });
+      qc.invalidateQueries({ queryKey: ["routing-plan-items"] });
     },
   });
 
@@ -692,7 +696,7 @@ export default function Dashboard() {
                 confirmClear ? (
                   <div className={styles.clearRow}>
                     <span className={styles.clearConfirmText}>
-                      Clear {terminalJobs.length} finished job{terminalJobs.length !== 1 ? "s" : ""}?
+                      Delete all finished jobs, their history, and plans (including unapproved suggestions)?
                     </span>
                     <button
                       onClick={() => clearMutation.mutate()}
@@ -702,6 +706,7 @@ export default function Dashboard() {
                       onClick={() => setConfirmClear(false)}
                       style={{ padding: "3px 10px", borderRadius: 6, border: "1px solid var(--border)", background: "transparent", color: "var(--text-muted)", fontSize: "var(--text-xs)", cursor: "pointer" }}
                     >Cancel</button>
+                    {clearMutation.isError && <span role="alert">{clearMutation.error.message}</span>}
                   </div>
                 ) : (
                   <button

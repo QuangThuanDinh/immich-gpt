@@ -93,6 +93,22 @@ beforeEach(() => {
 });
 
 describe("Dashboard workflow", () => {
+  it("warns that clearing jobs deletes plans and displays cleanup failures", async () => {
+    mocks.getJobs.mockResolvedValue([{
+      id: "finished-job", job_type: "asset_sync", status: "completed",
+      progress_percent: 100, created_at: new Date().toISOString(),
+    }]);
+    mocks.clearTerminalJobs.mockRejectedValue(new Error("Worker is still stopping"));
+    renderDashboard();
+
+    fireEvent.click(await screen.findByRole("button", { name: /Clear finished/i }));
+    expect(screen.getByText(/their history, and plans \(including unapproved suggestions\)/i))
+      .toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Yes" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Worker is still stopping");
+    expect(mocks.clearTerminalJobs).toHaveBeenCalledOnce();
+  });
+
   it("links dashboard stat cards to their related pages", async () => {
     mocks.getAssetCount.mockResolvedValue({ count: 12 });
     mocks.listRoutingNodes.mockResolvedValue([

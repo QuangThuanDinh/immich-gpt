@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Text, DateTime, Float, Integer, JSON
+from sqlalchemy import Column, String, Text, DateTime, Float, Integer, JSON, Boolean
 from sqlalchemy.sql import func
 from ..database import Base
 
@@ -12,6 +12,7 @@ class JobRun(Base):
     # status: queued, starting, syncing_assets, preparing_image, classifying_ai,
     #         validating_result, saving_suggestion, writing_results, completed, failed, cancelled, paused
     status = Column(String, default="queued", index=True)
+    worker_active = Column(Boolean, nullable=False, default=False, server_default="0")
     current_step = Column(String, nullable=True)
     progress_percent = Column(Float, default=0.0)
     processed_count = Column(Integer, default=0)
