@@ -6,17 +6,17 @@
     via the "Template repositories" setting in the CA plugin.
 
     Plugin URL for manual import:
-      https://raw.githubusercontent.com/titatom/immich-gpt/main/unraid/immich-gpt.xml
+      https://raw.githubusercontent.com/QuangThuanDinh/immich-gpt/main/unraid/immich-gpt.xml
   -->
 
   <Name>immich-gpt</Name>
-  <Repository>ghcr.io/titatom/immich-gpt:latest</Repository>
+  <Repository>ghcr.io/quangthuandinh/immich-gpt:latest</Repository>
   <Registry>https://ghcr.io</Registry>
   <Network>bridge</Network>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
-  <Support>https://github.com/titatom/immich-gpt/issues</Support>
-  <Project>https://github.com/titatom/immich-gpt</Project>
+  <Support>https://github.com/QuangThuanDinh/immich-gpt/issues</Support>
+  <Project>https://github.com/QuangThuanDinh/immich-gpt</Project>
   <Overview>
     AI-first metadata enrichment and organisation for Immich.
 
@@ -34,12 +34,13 @@
     empty database does the first OIDC user become admin.
 
     Single-container — no Redis, no separate worker process required.
-    All jobs run in-process using a lightweight thread pool.
+    The Go API, jobs, and scheduler run in one process.
+    Python and Node.js are not required in the running container.
   </Overview>
   <Category>MediaApp:Photos Tools:</Category>
   <WebUI>http://[IP]:[PORT:8000]</WebUI>
-  <TemplateURL>https://raw.githubusercontent.com/titatom/immich-gpt/main/unraid/immich-gpt.xml</TemplateURL>
-  <Icon>https://raw.githubusercontent.com/titatom/immich-gpt/main/unraid/icon.png</Icon>
+  <TemplateURL>https://raw.githubusercontent.com/QuangThuanDinh/immich-gpt/main/unraid/immich-gpt.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/QuangThuanDinh/immich-gpt/main/unraid/icon.png</Icon>
   <ExtraParams>--restart=unless-stopped</ExtraParams>
   <PostArgs/>
   <DonateText>Buy me a coffee</DonateText>
@@ -234,11 +235,11 @@
 
   <!-- ── Worker ────────────────────────────────────────────────────────── -->
   <Config
-    Name="Worker Threads"
+    Name="Concurrent Jobs"
     Target="WORKER_CONCURRENCY"
     Default="2"
     Mode=""
-    Description="Number of background job threads (sync + classification). 2 is enough for most home servers. Increase if you have many assets and a fast AI provider."
+    Description="Number of concurrent jobs in the bounded Go worker pool (sync + classification). 2 is enough for most home servers."
     Type="Variable"
     Display="advanced"
     Required="false"
@@ -256,19 +257,6 @@
     Required="false"
     Mask="false"
   >20</Config>
-
-  <!-- ── Redis (optional, power-user) ──────────────────────────────────── -->
-  <Config
-    Name="Redis URL (optional)"
-    Target="REDIS_URL"
-    Default=""
-    Mode=""
-    Description="Leave blank to use the built-in thread-pool worker (recommended for Unraid). Set to redis://host:6379/0 only if you already run Redis on your home lab and want distributed workers."
-    Type="Variable"
-    Display="advanced"
-    Required="false"
-    Mask="false"
-  ></Config>
 
   <!-- ── Logging ────────────────────────────────────────────────────────── -->
   <Config

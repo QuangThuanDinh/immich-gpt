@@ -1,137 +1,93 @@
 # Development Guide
 
-This guide is for contributors who want to run `immich-gpt` from source instead of Docker.
-
 ## Prerequisites
 
-- Python 3.12
-- Node.js 18+
-- npm
-- Optional: Redis if you want to test the RQ worker path
+- Go 1.26 or newer
+- Node.js 22 or newer and npm, for React/Vite builds and frontend development only
+- Docker, if building a container image
 
-External services such as Immich, OpenAI, or OpenRouter are not required to run the automated tests, but they are required to exercise the full sync and classification flow manually.
+Python and Redis are not used. External Immich, AI and OIDC services are needed
+for manual integration testing, not for the automated Go tests.
 
 ## Repository layout
 
-- `backend/` — FastAPI app, database models, services, and tests
-- `frontend/` — React + TypeScript single-page app
-- `docs/` — end-user and operator documentation
-- `docker-compose.yml` — recommended production deployment
+- `backend/cmd/immich-gpt/` - executable and graceful shutdown
+- `backend/internal/app/` - API, storage, authentication and in-process jobs
+- `frontend/` - React/TypeScript UI
+- `docker-compose.yml` - single-container production deployment
 
 ## Backend
 
-Run the backend from the `backend/` directory so the settings loader reads the correct `.env` file.
+Run from `backend/` so `.env` and relative SQLite paths resolve correctly:
 
-1. Create a virtual environment and install dependencies:
+```sh
+cd backend
+go run ./cmd/immich-gpt
+```
 
-   ```bash
-   cd backend
-   python3 -m venv .venv
-   source .venv/bin/activate
-   pip install -r requirements.txt
-   ```
+The default address is `:8000`; `LISTEN_ADDRESS` overrides it. The default
+database is `sqlite:///./data/immich_gpt.db`. Go applies migrations at startup.
+A missing `SECRET_KEY` is generated and persisted beside the database in
+`.secret_key`; keep this file with database backups. Existing environment
+settings are still supported. Configure OIDC before trying to sign in.
 
-2. Create a `.env` file or export variables:
+Build the executable without a C toolchain:
 
-   ```bash
-   SECRET_KEY=$(python -c "import secrets; print(secrets.token_hex(32))")
-   export SECRET_KEY
-   export DATABASE_URL=sqlite:///./data/immich_gpt.db
-   export REDIS_URL=
-   ```
+```sh
+cd backend
+CGO_ENABLED=0 go build -trimpath -o immich-gpt ./cmd/immich-gpt
+```
 
-3. Start the API:
-
-   ```bash
-   cd backend
-   uvicorn app.main:app --host 0.0.0.0 --port 8000
-   ```
-
-The backend automatically applies Alembic migrations on startup.
+On PowerShell, set `$env:CGO_ENABLED = "0"` before `go build`.
 
 ## Frontend
 
-Start the Vite development server from `frontend/`:
-
-```bash
+```sh
 cd frontend
-npm install
-npx vite --host 0.0.0.0 --port 3000
+npm ci --legacy-peer-deps
+npm run dev -- --host 0.0.0.0
 ```
 
-The Vite config proxies `/api` requests to `http://localhost:8000`, so run the backend first.
+Vite runs on port `3000` and proxies `/api` to `localhost:8000`. Production
+uses compiled static files, not a Node server:
 
-## Optional Redis worker
+```sh
+cd frontend
+npm run build
+```
 
-The default development flow runs jobs in-process. If you want to test Redis-backed execution:
+The output is `backend/static/`. Go serves it from the same origin as the API.
+`STATIC_DIR` can override the static-files directory.
 
-1. Start Redis:
+## Quality checks
 
-   ```bash
-   redis-server --daemonize yes
-   ```
-
-2. Set `REDIS_URL=redis://localhost:6379/0`.
-
-3. Start a worker:
-
-   ```bash
-   cd backend
-   python3 -m app.workers.rq_worker
-   ```
-
-## Useful local URLs
-
-- Frontend dev server: `http://localhost:3000`
-- Backend API: `http://localhost:8000`
-- Health check: `http://localhost:8000/health`
-- OpenAPI docs: `http://localhost:8000/docs`
-
-## Test and quality commands
-
-Run focused checks from the relevant project directory:
-
-### Backend
-
-```bash
+```sh
 cd backend
-python3 -m pytest tests/ -v
+go test ./...
+go vet ./...
+go test -race ./...
 ```
 
-### Frontend tests
+Race detection needs a supported C toolchain, unlike the production build.
+Use Linux CI if the local platform lacks that toolchain.
 
-```bash
-cd frontend
-npm test
-```
-
-### Frontend lint
-
-```bash
+```sh
 cd frontend
 npm run lint
-```
-
-### Frontend type-check
-
-```bash
-cd frontend
 npx tsc --noEmit
+npm test
+npm run build
 ```
 
-## Development workflow
+## Runtime lifecycle and memory
 
-1. Start backend and frontend.
-2. Complete the first-run setup wizard.
-3. Configure Immich and an AI provider in **Settings**.
-4. Use **Dashboard** to sync assets and run classification.
-5. Review and approve routing decisions from **Routing plans**.
-6. Inspect **Jobs** and **Logs** when debugging.
+`WORKER_CONCURRENCY` limits concurrent background jobs. Per-user processing
+concurrency controls AI requests within a job. The scheduler runs in-process,
+not as another service. Terminating the executable cancels background work,
+stops scheduling and shuts down HTTP.
 
-## Common contributor pitfalls
-
-- Run the backend from `backend/`, not the repo root, so `.env` is loaded correctly.
-- Do not forget `SECRET_KEY`; startup validation rejects empty or weak values.
-- Leave `REDIS_URL` empty unless you actually want the Redis/RQ path.
-- If you split frontend and backend across different origins, set `CORS_ORIGINS` explicitly.
-- If you test behind HTTPS, set `SESSION_COOKIE_SECURE=true`.
+For a memory comparison, measure the same container metric before and after
+upgrade, both immediately after startup and after repeated sync/routing runs.
+Record peak memory as well as warm-idle memory. A finite test run can identify
+retained resources and unbounded growth, but cannot guarantee the absence of
+every possible leak.

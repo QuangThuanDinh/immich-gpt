@@ -6,18 +6,19 @@ This guide explains how immich-gpt is put together and how data moves through th
 
 immich-gpt is a web application with:
 
-- a Python FastAPI backend
+- a Go HTTP backend
 - a React and TypeScript frontend
 - a SQLite database
-- an optional Redis plus RQ worker path for background jobs
+- a bounded in-process Go worker pool and recurring scheduler
 
-In production, the frontend is built into static assets and served by FastAPI from the same container.
+In production, React/Vite is built into static assets and served by Go from the
+same container. Node.js runs only at build time. Python and Redis are removed.
 
 ## System diagram
 
 ```text
 ┌─────────────┐    ┌──────────────────────┐    ┌────────────┐
-│   Browser   │───▶│   FastAPI backend    │───▶│   Immich   │
+│   Browser   │───▶│     Go backend      │───▶│   Immich   │
 │  React SPA  │    │                      │    │   Server   │
 └─────────────┘    │  auth                │    └────────────┘
                    │  settings            │
@@ -58,7 +59,7 @@ The main navigation includes:
 
 ### Backend
 
-The FastAPI backend handles:
+The Go backend handles:
 
 - authentication and sessions
 - first-user bootstrap
@@ -88,40 +89,26 @@ SQLite stores:
 
 The normal deployment is a single container:
 
-- FastAPI serves the API
-- FastAPI serves the built frontend
+- Go serves the API
+- Go serves the built frontend
 - SQLite lives under `/data`
-- background jobs run in-process via a `ThreadPoolExecutor`
+- background jobs run in-process via a bounded Go worker pool
+- recurring schedules execute in the same Go process
 
 This keeps the operational model simple for home labs and small servers.
 
-### Optional Redis mode
-
-If `REDIS_URL` is set:
-
-- new jobs are dispatched through RQ
-- the FastAPI process automatically starts an in-process RQ worker
-  thread on lifespan startup (one thread per `WORKER_CONCURRENCY`
-  slot) so the same single container that enqueues jobs also drains
-  the queue
-- you can additionally run one or more separate worker containers
-  (`python -m app.workers.rq_worker`) for horizontal scaling
-
-This is useful only if you already operate Redis and want a more
-distributed worker model.
+Redis/RQ and separate worker containers are not supported by the Go runtime.
+Existing single-container deployments retain their API port, configuration,
+SQLite database and persistent secret. Go migrations replace Alembic at startup.
 
 ## Request and data flow
 
 ## 1. First-run setup
 
-When no users exist:
-
-1. the frontend checks setup status
-2. the setup page is shown
-3. the first admin is created
-4. the user is logged in immediately with a session cookie
-
-After the first account exists, setup is locked and new users must be created through admin flows.
+Users sign in through the existing configured OIDC provider. The first user
+becomes admin only on an empty database. Existing accounts link by exact
+username once, preserving roles and owned data. No password or setup-wizard
+fallback runs.
 
 ## 2. Sync flow
 
@@ -231,7 +218,7 @@ During development:
 In production:
 
 - `npx vite build` writes static assets into `backend/static`
-- FastAPI serves those assets and falls back to `index.html` for SPA routes
+- Go serves those assets and falls back to `index.html` for SPA routes
 
 ## Security and operational notes
 

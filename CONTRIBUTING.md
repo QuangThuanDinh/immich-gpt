@@ -14,7 +14,8 @@ Thanks for contributing to `immich-gpt`.
 
 ```bash
 cd backend
-python3 -m pytest tests/ -v
+go test ./...
+go vet ./...
 ```
 
 ### Frontend

@@ -1,5 +1,6 @@
 # Python
 __pycache__/
+.pytest_cache/
 *.py[cod]
 *.so
 .env
@@ -19,6 +20,11 @@ data/
 node_modules/
 frontend/dist/
 backend/static/
+
+# Go
+backend/immich-gpt
+backend/immich-gpt.exe
+backend/coverage.out
 
 # Logs
 logs/

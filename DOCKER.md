@@ -1,6 +1,8 @@
 # Docker Deployment Guide
 
-Immich GPT ships as a **single Docker image**.  Background jobs run in-process via a Python `ThreadPoolExecutor` — no extra services needed.  If you already run Redis on your home lab, you can point `REDIS_URL` at it and jobs will be dispatched through RQ instead — still the same single image.
+Immich GPT ships as a **single Docker image**. The Go executable serves the API,
+React assets, background jobs, and scheduler. Python, Node.js, Redis, and RQ are
+not present in production. Node/Vite and the Go compiler run only in build stages.
 
 ---
 
@@ -27,7 +29,7 @@ docker run -d \
   -e OIDC_CLIENT_ID=immich-gpt \
   -e OIDC_CLIENT_SECRET=YOUR_CLIENT_SECRET \
   -e OIDC_REDIRECT_URI=https://photos-ai.example.com/api/auth/oidc/callback \
-  ghcr.io/titatom/immich-gpt:latest
+  ghcr.io/quangthuandinh/immich-gpt:latest
 ```
 
 ### Docker Compose
@@ -57,36 +59,22 @@ See [OIDC configuration and migration](README.md#oidc-only-authentication-and-ex
 
 ---
 
-## Optional: Redis for background workers
+## Background jobs
 
-If you already run Redis on your home lab and want to dispatch jobs through it instead of the built-in thread pool, set `REDIS_URL` in your `.env` or in the Unraid template:
-
-```dotenv
-REDIS_URL=redis://192.168.1.x:6379/0
-```
-
-When `REDIS_URL` is set, the FastAPI process automatically starts an in-process RQ worker (one thread per `WORKER_CONCURRENCY` slot) so the same single container that enqueues jobs also drains the queue.  No separate worker container is required.
-
-For horizontal scaling you can additionally run one or more dedicated RQ worker containers off the same image:
-
-```bash
-docker run -d \
-  --name immich-gpt-worker \
-  --restart unless-stopped \
-  -v /path/to/appdata/immich-gpt:/data \
-  -e DATABASE_URL=sqlite:////data/immich_gpt.db \
-  -e REDIS_URL=redis://192.168.1.x:6379/0 \
-  ghcr.io/titatom/immich-gpt:latest \
-  python -m app.workers.rq_worker
-```
-
-> For most home-server installs the built-in thread pool (no Redis) is the right choice.
+The bounded Go worker pool runs in the same process as the API. Set
+`WORKER_CONCURRENCY` to control concurrent jobs. The scheduler also runs
+in-process. No extra ports, services, or credentials are required for workers.
+Stopping the container stops the API, workers, and scheduler together.
+Redis/RQ distributed workers are no longer supported.
 
 ---
 
 ## Building the image locally
 
-The production image uses a **two-stage build**: Node.js builds the React frontend, then the Python runtime stage copies the compiled assets.
+The production image uses separate Node/Vite and Go build stages, followed by
+a small Alpine runtime containing the executable, static assets and CA
+certificates. Build-time Go modules and npm packages are downloaded normally;
+the running application downloads no tools or runtimes.
 
 ```bash
 ./build.sh
@@ -128,13 +116,12 @@ DATA_DIR=/mnt/user/appdata/immich-gpt   # Unraid default
 | `OPENAI_API_KEY` | *(empty)* | OpenAI key (optional — configure via UI per user) |
 | `OPENAI_MODEL` | `gpt-4o` | Default model when using env-based OpenAI config |
 | `TZ` | `UTC` | IANA timezone used for displayed timestamps and job log clocks (for example, `America/Vancouver`) |
-| `WORKER_CONCURRENCY` | `2` | Background job threads (built-in thread pool only) |
+| `WORKER_CONCURRENCY` | `2` | Concurrent background jobs in the Go worker pool |
 | `ROUTING_PLAN_PAGE_SIZE` | `20` | Photos shown per Routing Plan review page (1–100) |
-| `REDIS_URL` | *(empty)* | Optional — set to `redis://host:6379/0` to enable RQ workers |
 | `DATABASE_URL` | `sqlite:////data/immich_gpt.db` | SQLite database path |
 | `LOG_LEVEL` | `INFO` | Logging verbosity: DEBUG, INFO, WARNING, ERROR |
 | `APP_PORT` | `8000` | Host port (Compose only) |
-| `IMMICH_GPT_IMAGE` | `ghcr.io/quangthuandinh/immich-gpt:0.6.32` | Image tag used by `docker-compose.yml` |
+| `IMMICH_GPT_IMAGE` | `ghcr.io/quangthuandinh/immich-gpt:0.7.0` | Image tag used by `docker-compose.yml` |
 
 ### Internet-exposed deployments
 
@@ -154,7 +141,10 @@ This marks the session cookie `Secure`, ensuring it is only sent over HTTPS.  Se
 docker compose pull && docker compose up -d
 ```
 
-Alembic migrations run automatically on startup — no manual migration step needed.
+Native Go migrations run automatically on startup against the existing SQLite
+database. Keep the same `/data` mount, `.secret_key`, OIDC configuration and
+port mapping. No manual reconfiguration or data conversion is needed for the
+single-container upgrade. Back up `/data` before upgrading.
 
 ---
 
@@ -190,8 +180,8 @@ The GitHub Actions workflow (`.github/workflows/docker.yml`) publishes automatic
 To publish manually:
 
 ```bash
-docker build -f Dockerfile.unraid -t ghcr.io/titatom/immich-gpt:latest \
-                                   -t ghcr.io/titatom/immich-gpt:1.0.0 .
-docker push ghcr.io/titatom/immich-gpt:latest
-docker push ghcr.io/titatom/immich-gpt:1.0.0
+docker build -f Dockerfile.unraid -t ghcr.io/quangthuandinh/immich-gpt:latest \
+                                   -t ghcr.io/quangthuandinh/immich-gpt:0.7.0 .
+docker push ghcr.io/quangthuandinh/immich-gpt:latest
+docker push ghcr.io/quangthuandinh/immich-gpt:0.7.0
 ```

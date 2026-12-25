@@ -4,10 +4,8 @@
 #
 # Single-container deployment — one image, no extra services required.
 #
-#   Background jobs run in-process via a ThreadPoolExecutor by default.
-#   No Redis needed.  If you already run Redis on your home lab, set
-#   REDIS_URL to dispatch jobs through RQ instead (WORKER_CONCURRENCY is
-#   ignored in that case).
+#   The Go backend runs background jobs and the scheduler in-process.
+#   No Python, Node.js, Redis, or separate worker runs in production.
 #
 # Quick start:
 #   cp .env.example .env   # fill in at minimum: DATA_DIR, IMMICH_URL
@@ -22,7 +20,7 @@
 services:
 
   app:
-    image: ${IMMICH_GPT_IMAGE:-ghcr.io/quangthuandinh/immich-gpt:0.6.34}
+    image: ${IMMICH_GPT_IMAGE:-ghcr.io/quangthuandinh/immich-gpt:0.7.0}
     # `docker compose build` requires Docker Buildx >= 0.17.
     # On older Unraid / distro Docker installs, build locally with:
     #   ./build.sh
@@ -69,9 +67,7 @@ services:
       # Set true when running behind HTTPS (e.g. Nginx/Caddy reverse proxy).
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
       # ── Worker ─────────────────────────────────────────────────────────
-      # Jobs run in-process by default — no Redis required.
-      # Set REDIS_URL only if you already run Redis on your home lab.
-      REDIS_URL: ${REDIS_URL:-}
+      # Bounded Go worker pool; no Redis or separate worker.
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
       # ── Logging ────────────────────────────────────────────────────────
       # Valid values: DEBUG, INFO, WARNING, ERROR

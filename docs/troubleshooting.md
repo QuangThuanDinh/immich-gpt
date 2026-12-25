@@ -8,12 +8,13 @@ This guide covers the most common issues when deploying or running `immich-gpt`.
 
 `SECRET_KEY` is required by the backend and must be a strong random value at least 32 characters long.
 
-In Docker deployments, leaving `SECRET_KEY` blank is fine because the container entrypoint generates one automatically on first boot and stores it in `/data/.secret_key`.
+Leaving `SECRET_KEY` blank is fine: Go generates one on first boot and stores it
+beside the database (`/data/.secret_key` in Docker). Keep the existing key on upgrade.
 
 For native runs, generate one manually:
 
 ```bash
-python -c "import secrets; print(secrets.token_hex(32))"
+openssl rand -hex 32
 ```
 
 Then place it in `backend/.env` or your shell environment.
@@ -66,7 +67,7 @@ Useful checks:
 
 ### Single-container mode
 
-This is the default mode. Jobs run in-process using a Python thread pool. No Redis is required.
+Jobs run in-process using a bounded Go worker pool. No Redis is required.
 
 Check:
 
@@ -74,25 +75,8 @@ Check:
 - the app logs show job creation and progress
 - the Immich connection and AI provider both test successfully
 
-### Redis / RQ mode
-
-If `REDIS_URL` is set:
-
-- confirm Redis is reachable from the app container
-- the FastAPI process auto-starts an in-process RQ worker thread on
-  startup. Look for `Inline RQ worker started` in the app logs to
-  confirm. If that line is missing, jobs will queue but never run.
-- if you also run dedicated `python -m app.workers.rq_worker`
-  containers, confirm they share the same `REDIS_URL` and
-  `DATABASE_URL` as the app container
-
-If Redis enqueue fails, the app falls back to in-process execution via
-the `ThreadPoolExecutor`.
-
-> Historical note: prior releases enqueued jobs to Redis but never spawned a
-> consumer in the single-container layout, leaving every job stuck in the
-> `queued` state.  Setting `REDIS_URL=""` (the default) was the only working
-> configuration.  The auto-spawned in-process worker fixes this.
+Redis/RQ mode has been removed. A nonempty `REDIS_URL` is rejected at startup,
+not silently ignored. Empty legacy values remain compatible.
 
 ## Real-time progress does not update behind a reverse proxy
 
@@ -213,6 +197,6 @@ Collect these details before opening an issue:
 - deployment method (`docker compose`, `docker run`, native dev, Unraid)
 - exact `immich-gpt` version
 - relevant log lines
-- whether Redis is enabled
+- configured worker and per-user processing concurrency
 - whether HTTPS / reverse proxy is involved
 - what you already tested

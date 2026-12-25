@@ -70,9 +70,10 @@ openssl rand -hex 32
 
 If this value does not match your deployment, login will fail because the browser will reject the session cookie.
 
-### Redis is optional
+### Background jobs
 
-immich-gpt does not require Redis for normal use. Background jobs run in-process by default. Only set `REDIS_URL` if you already run Redis and want to use RQ workers.
+The Go backend runs jobs and the scheduler in-process. Redis, Python and a
+separate worker service are not needed or supported.
 
 ## First login and initial setup
 

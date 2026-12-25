@@ -34,7 +34,6 @@ These remain process-level settings:
 - `SESSION_COOKIE_NAME`
 - `SESSION_COOKIE_SAMESITE`
 - `DATABASE_URL`
-- `REDIS_URL`
 - `WORKER_CONCURRENCY`
 - `CORS_ORIGINS`
 - `LOG_LEVEL`
@@ -44,8 +43,7 @@ These remain process-level settings:
 
 | Mode | What changes |
 |------|--------------|
-| Single container | Default mode; jobs run in-process via a thread pool |
-| Redis plus RQ | Set `REDIS_URL`; job execution moves to RQ workers |
+| Single container | Go serves HTTP, jobs and scheduling in one process |
 | Frontend dev server | Set `CORS_ORIGINS` if the frontend is served from a different origin |
 | HTTPS behind reverse proxy | Set `SESSION_COOKIE_SECURE=true` |
 
@@ -58,7 +56,7 @@ These variables are primarily used by `.env.example` and `docker-compose.yml`.
 | `DATA_DIR` | `/mnt/user/appdata/immich-gpt` | Host path mounted to `/data` for the SQLite database, settings, job history, routing data, and generated secret |
 | `LOG_DIR` | unset | Optional host path mounted to `/logs` for persistent rotating logs |
 | `APP_PORT` | `8000` | Host port mapped to container port `8000` |
-| `IMMICH_GPT_IMAGE` | `ghcr.io/quangthuandinh/immich-gpt:0.6.34` | Image tag used by `docker-compose.yml` |
+| `IMMICH_GPT_IMAGE` | `ghcr.io/quangthuandinh/immich-gpt:0.7.0` | Image tag used by `docker-compose.yml` |
 
 ## Core runtime variables
 
@@ -126,8 +124,10 @@ before upgrading an existing database.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `REDIS_URL` | empty | Optional Redis connection string for RQ mode. When set, the FastAPI process auto-starts an in-process RQ worker thread so the same single container drains the queue. |
-| `WORKER_CONCURRENCY` | `2` | Thread count. In default mode this sizes the in-process `ThreadPoolExecutor`. In RQ mode it sizes the in-process RQ worker pool (one `SimpleWorker` thread per slot). |
+| `WORKER_CONCURRENCY` | `2` | Maximum concurrent jobs in the bounded in-process Go worker pool |
+
+Redis/RQ is removed. Existing empty `REDIS_URL` values are harmless; nonempty
+values are rejected rather than silently selecting a different execution path.
 
 ## Image-processing variables
 
@@ -141,7 +141,7 @@ These are advanced runtime values that most users will never need to change.
 
 ## `SECRET_KEY` behavior
 
-`SECRET_KEY` is required by the backend settings validator. In normal Docker deployments, the entrypoint script handles this for you:
+The Go backend validates and manages `SECRET_KEY` directly:
 
 - if you set a valid `SECRET_KEY`, it is used directly
 - if you leave it blank, the container generates one on first boot
@@ -252,7 +252,7 @@ The Docker path is the one you usually want in production because `/data` is mou
 
 ## CORS
 
-For the normal production setup, FastAPI serves both the API and the built frontend, so no special CORS configuration is needed.
+For the normal production setup, Go serves both the API and the built frontend, so no special CORS configuration is needed.
 
 Set `CORS_ORIGINS` only when the frontend runs from a different origin, for example:
 

@@ -8,10 +8,11 @@
 
 immich-gpt is a self-hosted web app that connects to your Immich library, pulls thumbnails and metadata, asks an AI model for descriptions, tags, and routing destinations, and lets you approve every write-back before it reaches Immich.
 
-**Version 0.6.34** removes unused AI payloads with one-time startup compaction,
-cleans up job-owned history on deletion, and bounds asset-processing memory.
-Back up your database before upgrading: removed payloads cannot be recovered
-by downgrading. OIDC-only login and your existing provider configuration remain.
+**Version 0.7.0** replaces the Python backend with Go. The API, background jobs,
+and scheduler run in one process; production contains no Python or Node.js.
+React/Vite is unchanged, and Node.js is used only to build frontend assets.
+Existing SQLite data, persisted secrets, OIDC configuration, and port mappings
+are retained. Back up `/data` before upgrading.
 
 ## Enhancements in this fork
 
@@ -49,9 +50,7 @@ deletion from automatically reclassifying photos. Archiving alone deletes
 nothing. SQLite reuses pages freed by deletion; it is not compacted on every
 delete.
 
-Deletion waits until the job's worker has stopped writing. The single-process,
-non-Redis deployment clears stale worker flags after a restart; Redis-backed
-workers clear their flags on task exit or retry. Classification hydrates at
+Deletion waits until the job's worker has stopped writing. The single-process deployment clears stale worker flags after a restart. Classification hydrates at
 most 100 assets at a time, sync relationship scans avoid full-library metadata
 loads, and album responses are released after their album is processed. Immich
 may still require a full-album response. No service or dependency is added.
@@ -121,12 +120,12 @@ Start here, then jump to the guide that matches your job.
 | Guide | What it covers |
 |------|-----------------|
 | [`docs/getting-started.md`](docs/getting-started.md) | First install, first login, and a safe first workflow |
-| [`DOCKER.md`](DOCKER.md) | Docker Compose, `docker run`, Unraid, Redis workers, upgrades |
+| [`DOCKER.md`](DOCKER.md) | Docker Compose, `docker run`, Unraid, Go runtime, upgrades |
 | [`docs/reverse-proxy.md`](docs/reverse-proxy.md) | Nginx, Caddy, Traefik, HTTPS, and SSE buffering |
 | [`docs/configuration.md`](docs/configuration.md) | Environment variables, provider settings, cookies, workers, CORS |
 | [`docs/architecture.md`](docs/architecture.md) | System design, data flow, jobs, storage, and write-back |
 | [`docs/troubleshooting.md`](docs/troubleshooting.md) | Startup, OIDC login, Immich connectivity, SSE, providers |
-| [`docs/development.md`](docs/development.md) | Local development, tests, frontend build, and Alembic |
+| [`docs/development.md`](docs/development.md) | Local development, Go tests, frontend build, and migrations |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to contribute changes to the project |
 
 ## Quick start
@@ -218,9 +217,9 @@ pre-create exact usernames to assign roles and may disable/delete accounts.
 This does not make Immich data shared between users: existing per-user
 isolation remains.
 
-The database migration adds OIDC identity/session fields, makes email/password
-storage optional, clears password-change flags, and invalidates old sessions
-and reset tokens. Linking an existing account clears its stored password hash.
+Earlier releases added OIDC identity/session fields and removed local password
+login. The Go upgrade preserves existing OIDC identities and application sessions.
+Linking an existing account clears its stored password hash.
 The username/password, password-reset/change and setup endpoints and UI are
 removed; there is no password fallback. **Back up the persistent database
 before upgrading**, confirm provider usernames match existing account names,
@@ -228,12 +227,11 @@ and configure OIDC before deploying the new image. A downgrade after creating
 or linking OIDC-only accounts requires operator credential restoration; it
 fails explicitly instead of deleting accounts or inventing credentials.
 
-Authentication stays in the existing FastAPI process/container. The approved
-new dependencies are `Authlib==1.9.5` and `itsdangerous==2.2.0`, with Authlib's
-JOSE dependencies; the existing HTTPX and cryptography libraries are reused.
-Install/build from `backend/requirements.txt` as before. No service, daemon,
-container, port, identity-provider bundle or worker is added. The existing
-background-job execution path does not change. At login, the backend makes
+Authentication stays in the same application process/container, implemented
+using Go OIDC/OAuth2 libraries and the existing database-backed session format.
+Go also reads existing Fernet-encrypted API keys using the persisted
+`SECRET_KEY`. No identity-provider bundle, additional service, container or
+port is added. At login, the backend makes
 outbound HTTPS requests to the configured provider's discovery, token, JWKS
 and sometimes UserInfo endpoints. Use your existing reverse proxy for HTTPS;
 no proxy is installed by this change.
@@ -243,7 +241,7 @@ cookie (Secure for HTTPS); provider tokens are not stored in it or in the
 database. ID tokens are signature/issuer/audience/expiry/nonce validated.
 Application sessions retain their existing database-backed 24-hour idle and
 seven-day maximum lifetime and cookie policy. Logout revokes the app session,
-not the provider SSO session. Uvicorn callback access logs redact the query;
+not the provider SSO session. Go does not log callback query strings;
 configure your existing proxy to omit callback query strings from its logs too.
 Provider access revocation is enforced at the next OIDC login; disable a local
 account to revoke its active application sessions immediately.
@@ -377,10 +375,10 @@ A safe rollout looks like this:
 | Docker Compose | Most users and home labs |
 | Unraid Community Apps | Unraid users who want a template-driven install |
 | `docker run` | Small manual deployments |
-| Redis + RQ worker | Advanced setups that already run Redis |
 | Local development | Contributors working on backend or frontend changes |
 
-immich-gpt runs as a single container by default. Background jobs use an in-process `ThreadPoolExecutor`, so Redis is optional rather than required.
+immich-gpt runs as a single container. Background jobs use a bounded Go worker
+pool in the API process; Redis/RQ and separate Python workers are removed.
 
 ## Configuration overview
 
@@ -397,8 +395,7 @@ The project supports both environment-based defaults and per-user settings in th
 | `OPENAI_API_KEY` | Optional default OpenAI key |
 | `OPENAI_MODEL` | Default OpenAI model |
 | `TZ` | IANA timezone for displayed timestamps and job log clocks (default: `UTC`) |
-| `REDIS_URL` | Optional Redis for RQ worker mode |
-| `WORKER_CONCURRENCY` | Thread count for built-in background jobs |
+| `WORKER_CONCURRENCY` | Concurrent jobs in the in-process Go worker pool |
 | `LOG_LEVEL` | Logging verbosity |
 
 UI settings take precedence for:
@@ -417,8 +414,8 @@ Useful built-in endpoints:
 |---------|---------|
 | `/health` | Basic health check |
 | `/api/health` | Health check under the API namespace |
-| `/docs` | Interactive OpenAPI docs |
-| `/redoc` | Alternative API reference UI |
+| `/docs`, `/redoc` | Native Go API route reference (no external scripts) |
+| `/openapi.json` | Compact OpenAPI route index |
 
 Core API areas include:
 
@@ -434,7 +431,7 @@ Core API areas include:
 
 ```text
 ┌─────────────┐    ┌──────────────────────┐    ┌────────────┐
-│   Browser   │───▶│   FastAPI (Python)   │───▶│   Immich   │
+│   Browser   │───▶│     Go backend      │───▶│   Immich   │
 │  React SPA  │    │                      │    │   Server   │
 └─────────────┘    │  auth + settings     │    └────────────┘
                    │  sync + job control  │
@@ -448,7 +445,38 @@ Core API areas include:
                 (persistent volume)
 ```
 
-FastAPI serves the API and, in production, the built React frontend from `backend/static`. SQLite stores users, settings, routing nodes, routing plans, synced assets, jobs, and audit logs. Optional Redis can be added when you want RQ workers.
+Go serves the API and the built React frontend from `backend/static`. SQLite
+stores users, settings, routing nodes, routing plans, synced assets, jobs, and
+audit logs. There are no extra services, worker containers, bundled CLIs, or
+runtime downloads.
+
+### Go execution and upgrade
+
+The `immich-gpt` executable runs inside the existing application container on
+port **8000**. It serves HTTP and static files and executes background jobs and
+recurring schedules in-process. `WORKER_CONCURRENCY` bounds concurrent jobs;
+per-user processing concurrency still controls parallel AI requests.
+`docker compose up -d` starts it; `docker compose stop` sends a termination
+signal and stops HTTP, jobs, and the scheduler.
+
+The existing `/data` mount, SQLite database, `/data/.secret_key`, environment
+configuration, and OIDC callback URL are retained. No manual data conversion or
+new credentials are required. The process needs write permission on `/data`
+and, when mounted, `/logs`. Existing Immich/API-provider credentials and the
+external OIDC provider are still required. The optional `/logs` mount keeps
+rotating logs.
+
+Builds download Go modules for SQLite, OIDC, encryption compatibility, and image
+processing, and npm dependencies for React/Vite. Docker build stages contain
+the Go compiler and Node.js; the final Alpine image contains only the Go
+application, static assets, and CA certificates. It does not contain Python,
+Node.js, Redis, or RQ. Redis-backed distributed execution is no longer supported.
+
+After taking a normal database backup, upgrade with
+`docker compose pull && docker compose up -d`. Native Go migrations run on
+startup against the same database. Published image tags change only after the
+GitHub Actions build succeeds; local source changes do not update a running
+container automatically.
 
 For a deeper architecture walkthrough, see [`docs/architecture.md`](docs/architecture.md).
 
@@ -458,7 +486,8 @@ For a deeper architecture walkthrough, see [`docs/architecture.md`](docs/archite
 
 ```bash
 cd backend
-python3 -m pytest tests/ -v
+go test ./...
+go vet ./...
 ```
 
 ### Frontend
@@ -477,7 +506,7 @@ cd frontend
 npx vite build
 ```
 
-That build writes static assets into `backend/static` so FastAPI can serve the SPA in production.
+That build writes static assets into `backend/static` so Go can serve the SPA in production.
 
 See [`docs/development.md`](docs/development.md) for local run commands, migrations, and contributor workflow details.
 
